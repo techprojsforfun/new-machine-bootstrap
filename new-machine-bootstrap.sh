@@ -129,12 +129,30 @@ ensure_managed_block() {
     $0 == marker { skip = 1; next }
     skip && $0 == end_marker { skip = 0; next }
     skip { next }
-    { print }
+    { lines[++line_count] = $0 }
+    END {
+      first = 1
+      while (first <= line_count && lines[first] == "") {
+        first++
+      }
+
+      last = line_count
+      while (last >= first && lines[last] == "") {
+        last--
+      }
+
+      for (i = first; i <= last; i++) {
+        print lines[i]
+      }
+    }
   ' "$file" > "$tmp_file"
 
   {
-    cat "$tmp_file"
-    printf "\n%s\n" "$marker"
+    if [ -s "$tmp_file" ]; then
+      cat "$tmp_file"
+      printf "\n"
+    fi
+    printf "%s\n" "$marker"
     printf "%s\n" "$content"
     printf "%s\n" "$end_marker"
   } > "$file"
@@ -313,6 +331,44 @@ cleanup_npm_global_ai_installs() {
   npm uninstall -g @openai/codex @google/gemini-cli opencode-ai >/dev/null 2>&1 || true
 }
 
+install_pay_respects() {
+  local bin_dir="$HOME/.local/bin"
+  local installer
+  local install_path
+
+  mkdir -p "$bin_dir"
+  case ":$PATH:" in
+    *":$bin_dir:"*) ;;
+    *) export PATH="$bin_dir:$PATH" ;;
+  esac
+
+  install_path="$(command -v pay-respects 2>/dev/null || true)"
+  if [ "$install_path" = "$bin_dir/pay-respects" ] &&
+    [ -x "$bin_dir/_pay-respects-module-100-runtime-rules" ] &&
+    [ -x "$bin_dir/_pay-respects-fallback-100-request-ai" ]; then
+    echo "pay-respects and modules are already installed in $bin_dir; skipping."
+    return 0
+  fi
+
+  REMOVE_CURRENT_BREW_BIN=1 remove_unmanaged_command_paths \
+    pay-respects \
+    _pay-respects-module-100-runtime-rules \
+    _pay-respects-fallback-100-request-ai
+
+  installer="$(mktemp)"
+  if ! curl -fsSL https://raw.githubusercontent.com/iffse/pay-respects/main/install.sh -o "$installer"; then
+    rm -f "$installer"
+    return 1
+  fi
+
+  if ! printf '\n' | sh "$installer" --bin-dir "$bin_dir"; then
+    rm -f "$installer"
+    return 1
+  fi
+
+  rm -f "$installer"
+}
+
 ensure_xcode_clt() {
   if xcode-select -p >/dev/null 2>&1; then
     echo "Xcode Command Line Tools are already installed; skipping."
@@ -441,20 +497,84 @@ open_privacy_settings() {
   pause_for_user "Approve anything you want in System Settings, then press Enter to continue."
 }
 
-HOMEBREW_SHELLENV='# Homebrew
-if [ -x /opt/homebrew/bin/brew ]; then
+HOMEBREW_SHELLENV="$(cat <<'ZSH'
+# Homebrew
+if [[ -z ${HOMEBREW_PREFIX:-} && -x /opt/homebrew/bin/brew ]]; then
   eval "$(/opt/homebrew/bin/brew shellenv)"
-elif [ -x /usr/local/bin/brew ]; then
+elif [[ -z ${HOMEBREW_PREFIX:-} && -x /usr/local/bin/brew ]]; then
   eval "$(/usr/local/bin/brew shellenv)"
-fi'
+fi
+ZSH
+)"
 
-ZSHRC_DEV_TOOLS="${HOMEBREW_SHELLENV}"'
+ZPROFILE_CUSTOM_ENV="$(cat <<'ZSH'
+# Custom Env Vars
+# User-local command installs
+local_bin="$HOME/.local/bin"
+case ":$PATH:" in
+  *":$local_bin:"*) ;;
+  *) export PATH="$local_bin:$PATH" ;;
+esac
+unset local_bin
+
+# Use Wave as editor
+export EDITOR='wsh editor'
+export VISUAL=$EDITOR
+
+# use bat for pagers like git log
+export PAGER=less
+
+# Make bat scrolling fast and colorful
+export LESS=-NFRQ
+
+# Enables colored output for many macOS/BSD command-line tools.
+export CLICOLOR=1
+
+# Sets what files fzf searches by default.
+export FZF_DEFAULT_COMMAND='fd --hidden --strip-cwd-prefix --exclude .git'
+
+# Makes Ctrl + T use that same smart file search.
+export FZF_CTRL_T_COMMAND=$FZF_DEFAULT_COMMAND
+ZSH
+)"
+
+ZSHRC_DEV_TOOLS="$(cat <<'ZSH'
+# Homebrew
+if [[ -z ${HOMEBREW_PREFIX:-} && -x /opt/homebrew/bin/brew ]]; then
+  eval "$(/opt/homebrew/bin/brew shellenv)"
+elif [[ -z ${HOMEBREW_PREFIX:-} && -x /usr/local/bin/brew ]]; then
+  eval "$(/usr/local/bin/brew shellenv)"
+fi
+
+has() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+# User-local command installs
+local_bin="$HOME/.local/bin"
+case ":$PATH:" in
+  *":$local_bin:"*) ;;
+  *) export PATH="$local_bin:$PATH" ;;
+esac
+unset local_bin
 
 # Completion support
 mkdir -p "$HOME/.zsh/completions"
-fpath=("$HOME/.zsh/completions" "$HOMEBREW_PREFIX/share/zsh/site-functions" $fpath)
+completion_dirs=("$HOME/.zsh/completions")
+if [[ -n ${HOMEBREW_PREFIX:-} && -d $HOMEBREW_PREFIX/share/zsh/site-functions ]]; then
+  completion_dirs+=("$HOMEBREW_PREFIX/share/zsh/site-functions")
+fi
+
+typeset -U fpath
+fpath=("${completion_dirs[@]}" "${fpath[@]}")
+unset completion_dirs
+
 autoload -Uz compinit
-compinit
+compinit -d "$HOME/.zcompdump"
+
+# Completion correction
+zstyle ':completion:*' completer _complete _correct _approximate
+zstyle ':completion:*:approximate:*' max-errors 1 numeric
 
 # Privacy-first defaults
 export DO_NOT_TRACK=1
@@ -469,30 +589,25 @@ export GEMINI_TELEMETRY_LOG_PROMPTS=false
 HISTFILE="$HOME/.zsh_history"
 HISTSIZE=100000
 SAVEHIST=100000
-setopt APPEND_HISTORY
-setopt SHARE_HISTORY
-setopt HIST_IGNORE_DUPS
-setopt HIST_IGNORE_SPACE
-setopt HIST_REDUCE_BLANKS
-setopt INC_APPEND_HISTORY
+setopt append_history share_history hist_ignore_dups hist_ignore_space hist_reduce_blanks inc_append_history
 
 # fzf
-if command -v fzf >/dev/null 2>&1; then
+if has fzf && [[ -t 0 && -t 1 ]]; then
   source <(fzf --zsh)
 fi
 
 # zoxide
-if command -v zoxide >/dev/null 2>&1; then
+if has zoxide; then
   eval "$(zoxide init zsh)"
 fi
 
 # atuin local shell history
-if command -v atuin >/dev/null 2>&1; then
+if has atuin; then
   eval "$(atuin init zsh)"
 fi
 
 # direnv
-if command -v direnv >/dev/null 2>&1; then
+if has direnv; then
   eval "$(direnv hook zsh)"
 fi
 
@@ -502,11 +617,16 @@ export NVM_DIR="$HOME/.nvm"
 __load_nvm() {
   unset -f nvm node npm npx corepack yarn pnpm __load_nvm 2>/dev/null || true
 
-  local brew_prefix
-  brew_prefix="$(brew --prefix 2>/dev/null || true)"
+  local nvm_script=''
 
-  if [ -n "$brew_prefix" ] && [ -s "$brew_prefix/opt/nvm/nvm.sh" ]; then
-    . "$brew_prefix/opt/nvm/nvm.sh"
+  if [[ -n ${HOMEBREW_PREFIX:-} && -s $HOMEBREW_PREFIX/opt/nvm/nvm.sh ]]; then
+    nvm_script="$HOMEBREW_PREFIX/opt/nvm/nvm.sh"
+  elif [[ -s $NVM_DIR/nvm.sh ]]; then
+    nvm_script="$NVM_DIR/nvm.sh"
+  fi
+
+  if [[ -n $nvm_script ]]; then
+    source "$nvm_script"
     nvm use default >/dev/null 2>&1 || true
   fi
 }
@@ -520,24 +640,77 @@ yarn() { __load_nvm; yarn "$@"; }
 pnpm() { __load_nvm; pnpm "$@"; }
 
 # AI CLI completions
-if command -v codex >/dev/null 2>&1; then
+if has codex; then
   __codex_completion="$(codex completion zsh 2>/dev/null || true)"
-  if [ -n "$__codex_completion" ]; then
+  if [[ -n $__codex_completion ]]; then
     eval "$__codex_completion"
   fi
   unset __codex_completion
 fi
 
 # starship prompt
-if command -v starship >/dev/null 2>&1; then
+if has starship && [[ -t 1 ]]; then
   eval "$(starship init zsh)"
 fi
 
-# zsh plugins: keep these near the end
-if [ -n "${HOMEBREW_PREFIX:-}" ]; then
-  [ -r "$HOMEBREW_PREFIX/share/zsh-autosuggestions/zsh-autosuggestions.zsh" ] && source "$HOMEBREW_PREFIX/share/zsh-autosuggestions/zsh-autosuggestions.zsh"
-  [ -r "$HOMEBREW_PREFIX/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh" ] && source "$HOMEBREW_PREFIX/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
-fi'
+# pay-respects: command suggestions on F key
+# Installed by bootstrap with the official upstream installer.
+if has pay-respects && [[ -t 0 && -t 1 ]]; then
+  eval "$(pay-respects zsh --alias)"
+fi
+
+# zsh plugins: syntax highlighting should be the last sourced zsh plugin
+if [[ -n ${HOMEBREW_PREFIX:-} ]]; then
+  [[ -r $HOMEBREW_PREFIX/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]] &&
+    source "$HOMEBREW_PREFIX/share/zsh-autosuggestions/zsh-autosuggestions.zsh"
+  [[ -r $HOMEBREW_PREFIX/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]] &&
+    source "$HOMEBREW_PREFIX/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
+fi
+ZSH
+)"
+
+ZSHRC_ALIASES="$(cat <<'ZSH'
+# Aliases
+if has eza; then
+  alias ls='eza --icons=auto --group-directories-first'
+  alias ll='eza -lh --git --icons=auto --group-directories-first'
+  alias la='eza -lah --git --icons=auto --group-directories-first'
+  alias lbin='eza -lah --binary --icons=auto --group-directories-first'
+else
+  alias ll='ls -lh'
+  alias la='ls -lah'
+fi
+
+if has bat; then
+  alias cat='bat --paging=never'
+  alias less='bat --paging=always'
+fi
+
+if has rg; then
+  alias grep='rg'
+fi
+
+alias e='wsh edit'
+alias v='wsh view .'
+alias c='clear'
+alias gs='git status'
+alias gco='git checkout'
+alias ga='git add'
+alias gc='git commit'
+alias glog='git log --graph --decorate --oneline --abbrev-commit --all --color'
+alias gd='git diff'
+alias reload='exec zsh -l'
+alias ..='cd ..'
+alias ...='cd ../..'
+alias ....='cd ../../..'
+
+mkcd() {
+  mkdir -p -- "$1" && cd -- "$1"
+}
+
+unfunction has 2>/dev/null
+ZSH
+)"
 
 SSH_CONFIG='Host *
   AddKeysToAgent yes
@@ -566,6 +739,7 @@ export HOMEBREW_PREFIX
 
 brew analytics off >/dev/null 2>&1 || true
 ensure_managed_block "$HOME/.zprofile" "# >>> bootstrap homebrew shellenv >>>" "$HOMEBREW_SHELLENV"
+ensure_managed_block "$HOME/.zprofile" "# >>> bootstrap custom env vars >>>" "$ZPROFILE_CUSTOM_ENV"
 
 log "Core formulae"
 install_formula curl curl cleanup_formula_command
@@ -590,6 +764,7 @@ install_formula git-delta delta cleanup_formula_command
 install_formula lazygit lazygit cleanup_formula_command
 install_formula pre-commit pre-commit cleanup_formula_command
 install_formula gitleaks gitleaks cleanup_formula_command
+install_formula zstd zstd cleanup_formula_command
 
 log "Shell formulae"
 install_formula zsh-completions "" ""
@@ -600,6 +775,7 @@ install_formula fzf fzf cleanup_formula_command
 install_formula zoxide zoxide cleanup_formula_command
 install_formula atuin atuin cleanup_formula_command
 install_formula direnv direnv cleanup_formula_command
+install_pay_respects
 
 log "Dura"
 install_formula dura dura cleanup_dura_install
@@ -669,6 +845,7 @@ git_set_if_missing delta.side-by-side true
 log "Shell and app configuration"
 brew completions link >/dev/null 2>&1 || true
 ensure_managed_block "$HOME/.zshrc" "# >>> bootstrap dev tools >>>" "$ZSHRC_DEV_TOOLS"
+ensure_managed_block "$HOME/.zshrc" "# >>> bootstrap aliases >>>" "$ZSHRC_ALIASES"
 merge_gemini_settings
 merge_wave_settings
 generate_completion_if_supported opencode opencode
