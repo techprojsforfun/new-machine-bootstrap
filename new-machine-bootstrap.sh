@@ -569,12 +569,23 @@ typeset -U fpath
 fpath=("${completion_dirs[@]}" "${fpath[@]}")
 unset completion_dirs
 
+# Completion behavior
+zstyle ':completion:*' completer _complete _correct _approximate
+zstyle ':completion:*:approximate:*' max-errors 1 numeric
+zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'
+
 autoload -Uz compinit
 compinit -d "$HOME/.zcompdump"
 
-# Completion correction
-zstyle ':completion:*' completer _complete _correct _approximate
-zstyle ':completion:*:approximate:*' max-errors 1 numeric
+# fzf shell integration
+if has fzf && [[ -t 0 && -t 1 ]]; then
+  source <(fzf --zsh)
+fi
+
+# fzf-tab
+if [[ -t 0 && -t 1 && -n ${HOMEBREW_PREFIX:-} && -r $HOMEBREW_PREFIX/opt/fzf-tab/share/fzf-tab/fzf-tab.zsh ]]; then
+  source "$HOMEBREW_PREFIX/opt/fzf-tab/share/fzf-tab/fzf-tab.zsh"
+fi
 
 # Privacy-first defaults
 export DO_NOT_TRACK=1
@@ -590,11 +601,6 @@ HISTFILE="$HOME/.zsh_history"
 HISTSIZE=100000
 SAVEHIST=100000
 setopt append_history share_history hist_ignore_dups hist_ignore_space hist_reduce_blanks inc_append_history
-
-# fzf
-if has fzf && [[ -t 0 && -t 1 ]]; then
-  source <(fzf --zsh)
-fi
 
 # zoxide
 if has zoxide; then
@@ -772,6 +778,7 @@ install_formula zsh-autosuggestions "" ""
 install_formula zsh-syntax-highlighting "" ""
 install_formula starship starship cleanup_formula_command
 install_formula fzf fzf cleanup_formula_command
+install_formula fzf-tab "" ""
 install_formula zoxide zoxide cleanup_formula_command
 install_formula atuin atuin cleanup_formula_command
 install_formula direnv direnv cleanup_formula_command
@@ -859,16 +866,25 @@ cat <<'EOF'
 
 Bootstrap complete.
 
-Next:
+Notes:
   1. Add this SSH public key to GitHub/GitLab/etc.:
      cat ~/.ssh/id_ed25519.pub
 
   2. For each repo you want Dura to protect:
      cd /path/to/repo && dura watch
-
-  3. Open a new terminal, or run:
-     source ~/.zshrc
-
-  4. Sign in to OpenCode, Codex, Gemini, and editor apps manually when you choose.
+     
+  3. Sign in to OpenCode, Codex, Gemini, and editor apps manually when you choose.
      This script did not write API keys, OAuth tokens, provider IDs, or .env secrets.
 EOF
+
+# ---- zsh shell extensions / plugin load order ----
+# 1. PATH/Homebrew first: make installed tools discoverable.
+# 2. fpath before compinit: tell zsh where completion definitions live.
+# 3. zstyle before compinit: configure completion behavior early.
+# 4. compinit: initialize zsh completion engine/cache.
+# 5. fzf-tab after compinit: replace Tab completion UI with fuzzy picker.
+# 6. fzf shell integration: add Ctrl-R/Ctrl-T/Alt-C fuzzy keybindings.
+# 7. shell hooks next: zoxide/atuin/direnv attach cd/history/env behavior.
+# 8. prompt after hooks: starship renders prompt using final shell state.
+# 9. command fixers after prompt ok: pay-respects adds command-not-found/f fixer.
+# 10. visual zsh plugins last: autosuggestions, then syntax highlighting last.
