@@ -613,6 +613,9 @@ if has atuin; then
 fi
 
 # direnv
+# To use: 
+# echo 'source .venv/bin/activate' > .envrc
+# direnv allow
 if has direnv; then
   eval "$(direnv hook zsh)"
 fi
