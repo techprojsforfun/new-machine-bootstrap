@@ -487,6 +487,76 @@ docker_desktop_cask_token() {
   return 1
 }
 
+run_with_timeout() {
+  local seconds="$1"
+  shift
+
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$seconds" "$@"
+    return $?
+  fi
+
+  perl -e '
+    my $seconds = shift @ARGV;
+    eval {
+      local $SIG{ALRM} = sub { die "timeout\n" };
+      alarm $seconds;
+      system @ARGV;
+      my $status = $?;
+      alarm 0;
+      exit($status == -1 ? 127 : $status >> 8);
+    };
+    exit 124 if $@ eq "timeout\n";
+    die $@ if $@;
+  ' "$seconds" "$@"
+}
+
+check_docker_desktop_readiness() {
+  local docker_cli="/Applications/Docker.app/Contents/Resources/bin/docker"
+  local compose_plugin="/Applications/Docker.app/Contents/Resources/cli-plugins/docker-compose"
+  local artifacts_ok=1
+  local info_output
+
+  if [ -x "$docker_cli" ]; then
+    echo "Docker Desktop CLI artifact is installed."
+  else
+    artifacts_ok=0
+    warn "Docker Desktop CLI artifact is missing: $docker_cli"
+  fi
+
+  if [ -x "$compose_plugin" ]; then
+    echo "Docker Compose plugin artifact is installed."
+  else
+    artifacts_ok=0
+    warn "Docker Compose plugin artifact is missing: $compose_plugin"
+  fi
+
+  if [ "$artifacts_ok" != "1" ]; then
+    if is_safe_mode; then
+      warn "Docker Desktop artifacts are incomplete, but safe mode will not reinstall the cask."
+      return 0
+    fi
+
+    return 1
+  fi
+
+  if ! command -v docker >/dev/null 2>&1; then
+    warn "docker is not on PATH yet. Open a new shell after Homebrew cask linking, or use $docker_cli directly."
+    return 0
+  fi
+
+  info_output="$(run_with_timeout 10 docker info 2>&1 >/dev/null)" && {
+    echo "Docker daemon is ready."
+    return 0
+  }
+
+  warn "Docker Desktop is installed, but the Docker daemon is not ready yet."
+  if [ -n "$info_output" ]; then
+    printf "%s\n" "$info_output" | sed 's/^/  docker info: /' >&2
+  fi
+  warn "Open Docker Desktop once, accept any terms/setup prompts, then rerun this script or run: docker info"
+}
+
 cleanup_docker_cli_formula_installs() {
   local remove_command_paths="${1:-0}"
   local formula
@@ -565,27 +635,10 @@ install_docker_desktop() {
     installed_cask="$cask"
   fi
 
-  if [ ! -x /Applications/Docker.app/Contents/Resources/bin/docker ] ||
-    [ ! -x /Applications/Docker.app/Contents/Resources/cli-plugins/docker-compose ]; then
-    if is_safe_mode; then
-      warn "Docker Desktop CLI artifacts are missing, but safe mode will not reinstall the cask."
-      return 0
-    fi
-
+  if ! check_docker_desktop_readiness; then
     warn "Docker Desktop CLI artifacts are missing. Reinstalling the cask to restore them."
     brew reinstall --cask "$installed_cask"
-  fi
-
-  if [ -x /Applications/Docker.app/Contents/Resources/bin/docker ]; then
-    echo "Docker Desktop CLI is installed."
-  else
-    warn "Docker Desktop installed, but the bundled docker CLI was not found where expected."
-  fi
-
-  if [ -x /Applications/Docker.app/Contents/Resources/cli-plugins/docker-compose ]; then
-    echo "Docker Compose plugin is bundled with Docker Desktop."
-  else
-    warn "Docker Desktop installed, but the bundled Docker Compose plugin was not found where expected."
+    check_docker_desktop_readiness
   fi
 }
 
@@ -1423,6 +1476,9 @@ EOF
 # - Docker Desktop quiet settings are created or filled in only for missing
 #   documented keys. Existing Docker Desktop settings, login items, and
 #   LaunchAgents are not removed or overwritten.
+# - Docker readiness is checked with a bounded docker info call. If Docker
+#   Desktop has not completed first-run setup, safe mode prints manual launch
+#   instructions and does not open Docker automatically.
 #
 # Unsafe reset mode: ./new-machine-bootstrap.sh --unsafe
 # Alias: ./new-machine-bootstrap.sh --reset
@@ -1517,6 +1573,11 @@ EOF
 #   docker-buildx, removes matching unmanaged Docker command paths, removes
 #   /usr/local/cli-plugins/docker-compose, and reinstalls Docker Desktop when it
 #   is already tracked by Homebrew.
+# - Homebrew cask installs Docker Desktop and its CLI/Compose links, but first
+#   launch may still be required to accept Docker terms, initialize settings,
+#   choose CLI/socket setup, and start the daemon. The script checks runtime
+#   readiness with a bounded docker info call and prints first-run instructions
+#   when the daemon is not ready. It does not auto-launch Docker Desktop.
 # - Docker Desktop settings are written to
 #   ~/Library/Group Containers/group.com.docker/settings-store.json, or the
 #   older settings.json path if that already exists. The bootstrap only writes
@@ -1527,7 +1588,9 @@ EOF
 #   not configure Kubernetes, extensions, Docker AI/model runner, MCP Toolkit,
 #   SBOM/background indexing, or Docker terminal settings, and it does not
 #   delete Docker containers, images, volumes, contexts, or the privileged
-#   helper com.docker.vmnetd.
+#   helper com.docker.vmnetd. It also intentionally avoids Docker's raw
+#   Docker.app/Contents/MacOS/install --user=<user> path while Homebrew cask is
+#   the installation source of truth.
 #
 # Shell/session behavior after any mode that appends or replaces shell blocks:
 # - ~/.local/bin is prepended in managed zprofile/zshrc blocks, which can make
