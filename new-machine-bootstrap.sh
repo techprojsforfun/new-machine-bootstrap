@@ -2,9 +2,11 @@
 set -euo pipefail
 
 # Interactive privacy-first macOS bootstrap.
-# Safe to rerun: installs are idempotent and script-owned config blocks are replaced in place.
+# Default safe mode avoids deleting/replacing existing custom installs or config.
+# Unsafe reset mode converges the machine by removing overlapping unmanaged state.
 
 ASSUME_YES="${BOOTSTRAP_ASSUME_YES:-0}"
+BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-safe}"
 INTERACTIVE=0
 SUDO_KEEPALIVE_PID=""
 
@@ -14,15 +16,24 @@ fi
 
 usage() {
   cat <<'EOF'
-Usage: ./bootstrap_optimized.sh [--yes]
+Usage: ./new-machine-bootstrap.sh [--safe|--unsafe] [--yes]
 
 Options:
-  --yes    Accept default prompts for noninteractive/bootstrap runs.
+  --safe     Non-destructive/default mode. Skip existing custom installs/config.
+  --unsafe   Destructive reset mode. Remove/replace overlapping unmanaged state.
+  --reset    Alias for --unsafe.
+  --yes      Accept default prompts for noninteractive/bootstrap runs.
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --safe)
+      BOOTSTRAP_MODE="safe"
+      ;;
+    --unsafe|--reset)
+      BOOTSTRAP_MODE="unsafe"
+      ;;
     --yes|-y)
       ASSUME_YES=1
       ;;
@@ -39,12 +50,34 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+case "$BOOTSTRAP_MODE" in
+  safe|unsafe)
+    ;;
+  *)
+    echo "Invalid BOOTSTRAP_MODE: $BOOTSTRAP_MODE" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+
 log() {
   printf "\n==> %s\n" "$*"
 }
 
 warn() {
   printf "Warning: %s\n" "$*" >&2
+}
+
+is_safe_mode() {
+  [ "$BOOTSTRAP_MODE" = "safe" ]
+}
+
+is_unsafe_mode() {
+  [ "$BOOTSTRAP_MODE" = "unsafe" ]
+}
+
+safe_skip() {
+  echo "Safe mode: $*"
 }
 
 confirm_step() {
@@ -119,10 +152,33 @@ ensure_managed_block() {
   local marker="$2"
   local content="$3"
   local end_marker="# END $marker"
+  local file_had_content=0
   local tmp_file
 
   ensure_parent_dir "$file"
   touch "$file"
+
+  if is_safe_mode; then
+    if grep -Fqx "$marker" "$file" || grep -Fqx "$end_marker" "$file"; then
+      safe_skip "$file already has bootstrap markers for '$marker'; leaving that block unchanged."
+      return 0
+    fi
+
+    if [ -s "$file" ]; then
+      file_had_content=1
+    fi
+
+    {
+      if [ "$file_had_content" = "1" ]; then
+        printf "\n"
+      fi
+      printf "%s\n" "$marker"
+      printf "%s\n" "$content"
+      printf "%s\n" "$end_marker"
+    } >> "$file"
+    return 0
+  fi
+
   tmp_file="$(mktemp)"
 
   awk -v marker="$marker" -v end_marker="$end_marker" '
@@ -177,6 +233,11 @@ remove_path() {
   local path="$1"
 
   if [ -e "$path" ] || [ -L "$path" ]; then
+    if is_safe_mode; then
+      safe_skip "would remove $path; leaving it in place."
+      return 0
+    fi
+
     echo "Removing unmanaged install artifact: $path"
     rm -rf "$path"
   fi
@@ -207,19 +268,40 @@ install_formula() {
   local formula="$1"
   local command_name="${2:-$formula}"
   local cleanup_function="${3:-}"
+  local existing_command
 
   if brew list --formula "$formula" >/dev/null 2>&1; then
-    if [ -n "$cleanup_function" ]; then
+    if is_unsafe_mode && [ -n "$cleanup_function" ]; then
       "$cleanup_function" "$command_name"
+      echo "$formula is already installed via Homebrew; reinstalling for unsafe reset mode."
+      brew reinstall "$formula"
+      return 0
     fi
+
+    if is_unsafe_mode; then
+      echo "$formula is already installed via Homebrew; reinstalling for unsafe reset mode."
+      brew reinstall "$formula"
+      return 0
+    fi
+
     echo "$formula is already installed via Homebrew; skipping."
     return 0
   fi
 
-  if [ -n "$cleanup_function" ]; then
-    REMOVE_CURRENT_BREW_BIN=1 "$cleanup_function" "$command_name"
-  elif [ -n "$command_name" ]; then
-    REMOVE_CURRENT_BREW_BIN=1 remove_unmanaged_command_paths "$command_name"
+  if is_safe_mode && [ -n "$command_name" ]; then
+    existing_command="$(command -v "$command_name" 2>/dev/null || true)"
+    if [ -n "$existing_command" ]; then
+      safe_skip "$command_name already exists at $existing_command; not installing Homebrew formula $formula over it."
+      return 0
+    fi
+  fi
+
+  if is_unsafe_mode; then
+    if [ -n "$cleanup_function" ]; then
+      REMOVE_CURRENT_BREW_BIN=1 "$cleanup_function" "$command_name"
+    elif [ -n "$command_name" ]; then
+      REMOVE_CURRENT_BREW_BIN=1 remove_unmanaged_command_paths "$command_name"
+    fi
   fi
 
   brew install "$formula"
@@ -227,13 +309,33 @@ install_formula() {
 
 install_cask() {
   local cask="$1"
+  local existing_command
 
   if brew list --cask "$cask" >/dev/null 2>&1; then
+    if is_unsafe_mode; then
+      echo "$cask is already installed via Homebrew; reinstalling for unsafe reset mode."
+      brew reinstall --cask "$cask"
+      return 0
+    fi
+
     echo "$cask is already installed via Homebrew; skipping."
     return 0
   fi
 
+  if is_safe_mode; then
+    existing_command="$(command -v "$cask" 2>/dev/null || true)"
+    if [ -n "$existing_command" ]; then
+      safe_skip "$cask already exists at $existing_command; not installing Homebrew cask $cask over it."
+      return 0
+    fi
+  fi
+
   brew install --cask "$cask"
+}
+
+jetbrains_mono_nerd_font_exists() {
+  compgen -G "$HOME/Library/Fonts/*JetBrains*Mono*Nerd*Font*" >/dev/null ||
+    compgen -G "/Library/Fonts/*JetBrains*Mono*Nerd*Font*" >/dev/null
 }
 
 install_optional_cask() {
@@ -241,7 +343,21 @@ install_optional_cask() {
   local label="${2:-$cask}"
 
   if brew list --cask "$cask" >/dev/null 2>&1; then
+    if is_unsafe_mode; then
+      if brew reinstall --cask "$cask"; then
+        return 0
+      fi
+
+      warn "$label failed to reinstall; continuing because this cask is optional."
+      return 0
+    fi
+
     echo "$label is already installed via Homebrew; skipping."
+    return 0
+  fi
+
+  if is_safe_mode && [ "$cask" = "font-jetbrains-mono-nerd-font" ] && jetbrains_mono_nerd_font_exists; then
+    safe_skip "$label appears to be installed outside Homebrew cask tracking; not installing over it."
     return 0
   fi
 
@@ -264,14 +380,35 @@ install_app_cask() {
   local app_name="$2"
 
   if brew list --cask "$cask" >/dev/null 2>&1; then
-    remove_path "$HOME/Applications/$app_name.app"
+    if is_unsafe_mode; then
+      remove_path "$HOME/Applications/$app_name.app"
+      echo "$app_name is already installed via Homebrew; reinstalling for unsafe reset mode."
+      brew reinstall --cask "$cask"
+      return 0
+    fi
+
     echo "$app_name is already installed via Homebrew; skipping."
+    return 0
+  fi
+
+  if is_safe_mode &&
+    { [ -e "/Applications/$app_name.app" ] || [ -L "/Applications/$app_name.app" ] ||
+      [ -e "$HOME/Applications/$app_name.app" ] || [ -L "$HOME/Applications/$app_name.app" ]; }; then
+    safe_skip "$app_name.app already exists outside Homebrew cask tracking; not replacing it."
     return 0
   fi
 
   remove_path "/Applications/$app_name.app"
   remove_path "$HOME/Applications/$app_name.app"
   brew install --cask "$cask"
+}
+
+brew_formula_installed() {
+  brew list --formula "$1" >/dev/null 2>&1
+}
+
+brew_cask_installed() {
+  brew list --cask "$1" >/dev/null 2>&1
 }
 
 git_set_if_missing() {
@@ -326,9 +463,229 @@ cleanup_node_pkg_install() {
 }
 
 cleanup_npm_global_ai_installs() {
+  if is_safe_mode; then
+    safe_skip "not uninstalling npm global AI CLIs."
+    return 0
+  fi
+
   command -v npm >/dev/null 2>&1 || return 0
 
   npm uninstall -g @openai/codex @google/gemini-cli opencode-ai >/dev/null 2>&1 || true
+}
+
+docker_desktop_cask_token() {
+  if brew_cask_installed docker-desktop; then
+    printf '%s\n' docker-desktop
+    return 0
+  fi
+
+  if brew_cask_installed docker; then
+    printf '%s\n' docker
+    return 0
+  fi
+
+  return 1
+}
+
+cleanup_docker_cli_formula_installs() {
+  local remove_command_paths="${1:-0}"
+  local formula
+
+  if is_safe_mode; then
+    safe_skip "not uninstalling standalone Docker formulae or removing Docker command paths."
+    return 0
+  fi
+
+  # Docker Desktop ships the matching docker CLI and Compose v2 plugin.
+  # Remove standalone formulae so the GUI app remains the source of truth.
+  for formula in docker docker-completion docker-compose docker-compose-completion docker-buildx; do
+    if brew_formula_installed "$formula"; then
+      echo "Removing standalone Homebrew formula: $formula"
+      brew uninstall --formula "$formula" >/dev/null 2>&1 || warn "Could not uninstall $formula; continuing."
+    fi
+  done
+
+  if [ "$remove_command_paths" != "1" ]; then
+    return 0
+  fi
+
+  REMOVE_CURRENT_BREW_BIN=1 remove_unmanaged_command_paths \
+    docker \
+    docker-compose \
+    docker-buildx \
+    docker-credential-desktop \
+    docker-credential-ecr-login \
+    docker-credential-osxkeychain
+
+  remove_path /usr/local/cli-plugins/docker-compose
+}
+
+install_docker_desktop() {
+  local cask="docker-desktop"
+  local installed_cask
+  local remove_command_paths=1
+  local existing_docker
+  local existing_compose
+
+  installed_cask="$(docker_desktop_cask_token || true)"
+  if [ -n "$installed_cask" ]; then
+    remove_command_paths=0
+  fi
+
+  cleanup_docker_cli_formula_installs "$remove_command_paths"
+
+  if [ -n "$installed_cask" ]; then
+    if is_unsafe_mode; then
+      remove_path "$HOME/Applications/Docker.app"
+      echo "Docker Desktop is already installed via Homebrew; reinstalling for unsafe reset mode."
+      brew reinstall --cask "$installed_cask"
+    else
+      echo "Docker Desktop is already installed via Homebrew; skipping."
+    fi
+  else
+    if is_safe_mode &&
+      { [ -e /Applications/Docker.app ] || [ -L /Applications/Docker.app ] ||
+        [ -e "$HOME/Applications/Docker.app" ] || [ -L "$HOME/Applications/Docker.app" ]; }; then
+      safe_skip "Docker.app already exists outside Homebrew cask tracking; not replacing it."
+      return 0
+    fi
+
+    if is_safe_mode; then
+      existing_docker="$(command -v docker 2>/dev/null || true)"
+      existing_compose="$(command -v docker-compose 2>/dev/null || true)"
+      if [ -n "$existing_docker" ] || [ -n "$existing_compose" ]; then
+        safe_skip "Docker CLI/Compose already exists outside Docker Desktop cask tracking; not installing Docker Desktop over it."
+        return 0
+      fi
+    fi
+
+    remove_path /Applications/Docker.app
+    remove_path "$HOME/Applications/Docker.app"
+    brew install --cask "$cask"
+    installed_cask="$cask"
+  fi
+
+  if [ ! -x /Applications/Docker.app/Contents/Resources/bin/docker ] ||
+    [ ! -x /Applications/Docker.app/Contents/Resources/cli-plugins/docker-compose ]; then
+    if is_safe_mode; then
+      warn "Docker Desktop CLI artifacts are missing, but safe mode will not reinstall the cask."
+      return 0
+    fi
+
+    warn "Docker Desktop CLI artifacts are missing. Reinstalling the cask to restore them."
+    brew reinstall --cask "$installed_cask"
+  fi
+
+  if [ -x /Applications/Docker.app/Contents/Resources/bin/docker ]; then
+    echo "Docker Desktop CLI is installed."
+  else
+    warn "Docker Desktop installed, but the bundled docker CLI was not found where expected."
+  fi
+
+  if [ -x /Applications/Docker.app/Contents/Resources/cli-plugins/docker-compose ]; then
+    echo "Docker Compose plugin is bundled with Docker Desktop."
+  else
+    warn "Docker Desktop installed, but the bundled Docker Compose plugin was not found where expected."
+  fi
+}
+
+configure_docker_desktop_quiet_defaults() {
+  local settings_dir="$HOME/Library/Group Containers/group.com.docker"
+  local settings_file="$settings_dir/settings-store.json"
+  local legacy_settings_file="$settings_dir/settings.json"
+  local file_to_write="$settings_file"
+
+  if is_safe_mode &&
+    ! docker_desktop_cask_token >/dev/null 2>&1 &&
+    [ ! -e /Applications/Docker.app ] &&
+    [ ! -L /Applications/Docker.app ] &&
+    [ ! -e "$HOME/Applications/Docker.app" ] &&
+    [ ! -L "$HOME/Applications/Docker.app" ]; then
+    safe_skip "Docker Desktop is not installed; not creating Docker Desktop settings."
+    return 0
+  fi
+
+  # Docker Desktop's current macOS settings store is settings-store.json. Older
+  # versions used settings.json, so preserve that path if it already exists.
+  if [ ! -e "$settings_file" ] && [ -e "$legacy_settings_file" ]; then
+    file_to_write="$legacy_settings_file"
+  fi
+
+  mkdir -p "$settings_dir"
+
+  DOCKER_DESKTOP_SETTINGS="$file_to_write" \
+    DOCKER_DESKTOP_SAFE_MODE="$([ "$BOOTSTRAP_MODE" = "safe" ] && printf true || printf false)" \
+    node <<'NODE'
+const fs = require("fs");
+const path = process.env.DOCKER_DESKTOP_SETTINGS;
+const safeMode = process.env.DOCKER_DESKTOP_SAFE_MODE === "true";
+
+let settings = {};
+
+if (fs.existsSync(path)) {
+  try {
+    settings = JSON.parse(fs.readFileSync(path, "utf8"));
+  } catch (error) {
+    if (safeMode) {
+      console.log(`Safe mode: ${path} is not valid JSON; not rewriting Docker Desktop settings.`);
+      process.exit(0);
+    }
+
+    const backup = `${path}.invalid-${Date.now()}.bak`;
+    fs.copyFileSync(path, backup);
+    settings = {};
+  }
+}
+
+const quietDefaults = {
+  // Avoid background network/update/analysis work unless the user opts in.
+  // Startup-at-login is handled separately through macOS login items and
+  // user LaunchAgents because Docker does not document that as a settings key.
+  analyticsEnabled: false,
+  silentModulesUpdate: false,
+  disableUpdate: true
+};
+
+let changed = false;
+
+for (const [key, value] of Object.entries(quietDefaults)) {
+  if (safeMode && Object.prototype.hasOwnProperty.call(settings, key)) {
+    continue;
+  }
+
+  if (settings[key] !== value) {
+    settings[key] = value;
+    changed = true;
+  }
+}
+
+if (!changed && fs.existsSync(path)) {
+  console.log("Docker Desktop quiet defaults are already present; skipping.");
+  process.exit(0);
+}
+
+fs.writeFileSync(path, `${JSON.stringify(settings, null, 2)}\n`);
+console.log(`${safeMode ? "Ensured missing" : "Enforced"} Docker Desktop quiet defaults in ${path}.`);
+NODE
+
+  if is_unsafe_mode; then
+    osascript <<'APPLESCRIPT' >/dev/null 2>&1 || true
+tell application "System Events"
+  repeat with itemName in {"Docker", "Docker Desktop"}
+    if exists login item itemName then
+      delete login item itemName
+    end if
+  end repeat
+end tell
+APPLESCRIPT
+
+    while IFS= read -r launch_agent; do
+      launchctl bootout "gui/$(id -u)" "$launch_agent" >/dev/null 2>&1 || true
+      remove_path "$launch_agent"
+    done < <(find "$HOME/Library/LaunchAgents" -maxdepth 1 \( -iname '*docker*' -o -iname '*com.docker*' \) -print 2>/dev/null || true)
+  else
+    safe_skip "not removing Docker login items or user LaunchAgents."
+  fi
 }
 
 install_pay_respects() {
@@ -347,6 +704,19 @@ install_pay_respects() {
     [ -x "$bin_dir/_pay-respects-module-100-runtime-rules" ] &&
     [ -x "$bin_dir/_pay-respects-fallback-100-request-ai" ]; then
     echo "pay-respects and modules are already installed in $bin_dir; skipping."
+    return 0
+  fi
+
+  if is_safe_mode && [ -n "$install_path" ]; then
+    safe_skip "pay-respects already exists at $install_path; not replacing it with the upstream installer."
+    return 0
+  fi
+
+  if is_safe_mode &&
+    { [ -e "$bin_dir/pay-respects" ] ||
+      [ -e "$bin_dir/_pay-respects-module-100-runtime-rules" ] ||
+      [ -e "$bin_dir/_pay-respects-fallback-100-request-ai" ]; }; then
+    safe_skip "partial pay-respects files already exist in $bin_dir; not overwriting them."
     return 0
   fi
 
@@ -384,6 +754,22 @@ ensure_xcode_clt() {
   fi
 }
 
+load_nvm_for_script() {
+  if [ -s "$BREW_PREFIX/opt/nvm/nvm.sh" ]; then
+    # shellcheck source=/dev/null
+    . "$BREW_PREFIX/opt/nvm/nvm.sh"
+    return 0
+  fi
+
+  if [ -s "$HOME/.nvm/nvm.sh" ]; then
+    # shellcheck source=/dev/null
+    . "$HOME/.nvm/nvm.sh"
+    return 0
+  fi
+
+  return 1
+}
+
 generate_completion_if_supported() {
   local command_name="$1"
   local base_name="$2"
@@ -393,6 +779,12 @@ generate_completion_if_supported() {
 
   command -v "$command_name" >/dev/null 2>&1 || return 0
   mkdir -p "$target_dir"
+
+  if is_safe_mode && [ -e "$target" ]; then
+    safe_skip "$target already exists; not overwriting generated completion."
+    return 0
+  fi
+
   tmp_file="$(mktemp)"
 
   if "$command_name" completion zsh > "$tmp_file" 2>/dev/null; then
@@ -416,6 +808,11 @@ generate_completion_if_supported() {
 
 merge_gemini_settings() {
   local settings="$HOME/.gemini/settings.json"
+
+  if is_safe_mode && [ -e "$settings" ]; then
+    safe_skip "$settings already exists; not rewriting Gemini settings."
+    return 0
+  fi
 
   mkdir -p "$HOME/.gemini"
 
@@ -446,6 +843,11 @@ NODE
 
 merge_wave_settings() {
   local settings="$HOME/.config/waveterm/settings.json"
+
+  if is_safe_mode && [ -e "$settings" ]; then
+    safe_skip "$settings already exists; not rewriting Wave settings."
+    return 0
+  fi
 
   mkdir -p "$HOME/.config/waveterm"
 
@@ -517,8 +919,8 @@ case ":$PATH:" in
 esac
 unset local_bin
 
-# Use Wave as editor
-export EDITOR='wsh editor'
+# Use vim as editor
+export EDITOR='vim'
 export VISUAL=$EDITOR
 
 # use bat for pagers like git log
@@ -726,6 +1128,15 @@ SSH_CONFIG='Host *
   UseKeychain yes
   IdentityFile ~/.ssh/id_ed25519'
 
+log "Bootstrap mode: $BOOTSTRAP_MODE"
+if is_unsafe_mode; then
+  warn "Unsafe reset mode can remove or replace overlapping command paths, apps, caches, npm globals, and managed config blocks."
+  if ! confirm_step "Continue with unsafe reset mode?" "N"; then
+    echo "Aborted before making reset-mode changes."
+    exit 1
+  fi
+fi
+
 log "macOS foundation"
 ensure_xcode_clt
 
@@ -746,7 +1157,11 @@ BREW_PREFIX="$(brew --prefix)"
 HOMEBREW_PREFIX="$BREW_PREFIX"
 export HOMEBREW_PREFIX
 
-brew analytics off >/dev/null 2>&1 || true
+if is_unsafe_mode; then
+  brew analytics off >/dev/null 2>&1 || true
+else
+  safe_skip "not changing Homebrew analytics setting."
+fi
 ensure_managed_block "$HOME/.zprofile" "# >>> bootstrap homebrew shellenv >>>" "$HOMEBREW_SHELLENV"
 ensure_managed_block "$HOME/.zprofile" "# >>> bootstrap custom env vars >>>" "$ZPROFILE_CUSTOM_ENV"
 
@@ -788,26 +1203,61 @@ install_formula direnv direnv cleanup_formula_command
 install_pay_respects
 
 log "Dura"
+_dura_was_installed=0
+if brew_formula_installed dura; then
+  _dura_was_installed=1
+fi
 install_formula dura dura cleanup_dura_install
-brew services start dura
-launchctl kickstart -kp "gui/$(id -u)/homebrew.mxcl.dura" >/dev/null 2>&1 || true
+if is_unsafe_mode || [ "$_dura_was_installed" = "0" ]; then
+  brew services start dura
+  launchctl kickstart -kp "gui/$(id -u)/homebrew.mxcl.dura" >/dev/null 2>&1 || true
+else
+  safe_skip "dura was already installed; not changing its launchd service state."
+fi
+unset _dura_was_installed
 
 log "Python and Node"
 install_formula uv uv cleanup_uv_install
-install_formula nvm "" cleanup_nvm_install
-cleanup_node_pkg_install
+_nvm_preexisting=0
+if brew_formula_installed nvm || [ -s "$HOME/.nvm/nvm.sh" ]; then
+  _nvm_preexisting=1
+fi
+
+if is_safe_mode && [ ! -s "$BREW_PREFIX/opt/nvm/nvm.sh" ] && [ -s "$HOME/.nvm/nvm.sh" ]; then
+  safe_skip "existing upstream nvm found at $HOME/.nvm/nvm.sh; not installing Homebrew nvm over it."
+else
+  install_formula nvm "" cleanup_nvm_install
+fi
+
+if is_unsafe_mode; then
+  cleanup_node_pkg_install
+else
+  safe_skip "not removing pkg-installer Node/npm artifacts from /usr/local."
+fi
 
 mkdir -p "$HOME/.nvm"
 export NVM_DIR="$HOME/.nvm"
 
-# Install Node LTS now; future shells lazy-load nvm.
-# shellcheck source=/dev/null
-. "$BREW_PREFIX/opt/nvm/nvm.sh"
-nvm install --lts
-nvm alias default 'lts/*'
-nvm use default
-corepack enable
+if load_nvm_for_script; then
+  if is_safe_mode && [ "$_nvm_preexisting" = "1" ]; then
+    safe_skip "nvm was already present; not changing Node versions, default alias, or Corepack state."
+    nvm use default >/dev/null 2>&1 || true
+  else
+    # Install Node LTS now; future shells lazy-load nvm.
+    nvm install --lts
+    nvm alias default 'lts/*'
+    nvm use default
+    corepack enable
+  fi
+else
+  warn "nvm is not available after install step; skipping Node LTS setup."
+fi
+unset _nvm_preexisting
 cleanup_npm_global_ai_installs
+
+log "Containers"
+install_docker_desktop
+configure_docker_desktop_quiet_defaults
 
 log "AI tools"
 install_formula opencode opencode cleanup_formula_command
@@ -822,8 +1272,30 @@ install_optional_cask font-jetbrains-mono-nerd-font "JetBrains Mono Nerd Font"
 install_app_cask cursor "Cursor"
 
 log "SSH"
+_ssh_dir_existed=0
+_ssh_key_existed=0
+_ssh_pub_existed=0
+_ssh_config_existed=0
+
+if [ -d "$HOME/.ssh" ]; then
+  _ssh_dir_existed=1
+fi
+if [ -f "$HOME/.ssh/id_ed25519" ]; then
+  _ssh_key_existed=1
+fi
+if [ -f "$HOME/.ssh/id_ed25519.pub" ]; then
+  _ssh_pub_existed=1
+fi
+if [ -f "$HOME/.ssh/config" ]; then
+  _ssh_config_existed=1
+fi
+
 mkdir -p "$HOME/.ssh"
-chmod 700 "$HOME/.ssh"
+if is_unsafe_mode || [ "$_ssh_dir_existed" = "0" ]; then
+  chmod 700 "$HOME/.ssh"
+else
+  safe_skip "$HOME/.ssh already exists; not changing directory permissions."
+fi
 
 if [ ! -f "$HOME/.ssh/id_ed25519" ]; then
   ssh-keygen -t ed25519 -C "developer@example.com" -f "$HOME/.ssh/id_ed25519" -N ""
@@ -833,11 +1305,32 @@ if [ ! -f "$HOME/.ssh/id_ed25519.pub" ]; then
   ssh-keygen -y -f "$HOME/.ssh/id_ed25519" > "$HOME/.ssh/id_ed25519.pub"
 fi
 
-chmod 600 "$HOME/.ssh/id_ed25519"
-chmod 644 "$HOME/.ssh/id_ed25519.pub"
+if is_unsafe_mode || [ "$_ssh_key_existed" = "0" ]; then
+  chmod 600 "$HOME/.ssh/id_ed25519"
+else
+  safe_skip "$HOME/.ssh/id_ed25519 already exists; not changing private-key permissions."
+fi
+
+if is_unsafe_mode || [ "$_ssh_pub_existed" = "0" ]; then
+  chmod 644 "$HOME/.ssh/id_ed25519.pub"
+else
+  safe_skip "$HOME/.ssh/id_ed25519.pub already exists; not changing public-key permissions."
+fi
+
 ensure_managed_block "$HOME/.ssh/config" "# >>> bootstrap ssh config >>>" "$SSH_CONFIG"
-chmod 600 "$HOME/.ssh/config"
-ssh-add --apple-use-keychain "$HOME/.ssh/id_ed25519" >/dev/null 2>&1 || true
+if is_unsafe_mode || [ "$_ssh_config_existed" = "0" ]; then
+  chmod 600 "$HOME/.ssh/config"
+else
+  safe_skip "$HOME/.ssh/config already exists; not changing config permissions."
+fi
+
+if is_unsafe_mode || [ "$_ssh_key_existed" = "0" ]; then
+  ssh-add --apple-use-keychain "$HOME/.ssh/id_ed25519" >/dev/null 2>&1 || true
+else
+  safe_skip "$HOME/.ssh/id_ed25519 already existed; not adding it to ssh-agent/keychain."
+fi
+
+unset _ssh_dir_existed _ssh_key_existed _ssh_pub_existed _ssh_config_existed
 
 log "Git"
 git_set_if_missing user.name "Example Developer"
@@ -853,7 +1346,11 @@ git_set_if_missing delta.navigate true
 git_set_if_missing delta.side-by-side true
 
 log "Shell and app configuration"
-brew completions link >/dev/null 2>&1 || true
+if is_unsafe_mode; then
+  brew completions link >/dev/null 2>&1 || true
+else
+  safe_skip "not creating/updating Homebrew completion symlinks."
+fi
 ensure_managed_block "$HOME/.zshrc" "# >>> bootstrap dev tools >>>" "$ZSHRC_DEV_TOOLS"
 ensure_managed_block "$HOME/.zshrc" "# >>> bootstrap aliases >>>" "$ZSHRC_ALIASES"
 merge_gemini_settings
@@ -891,3 +1388,171 @@ EOF
 # 8. prompt after hooks: starship renders prompt using final shell state.
 # 9. command fixers after prompt ok: pay-respects adds command-not-found/f fixer.
 # 10. visual zsh plugins last: autosuggestions, then syntax highlighting last.
+
+# ---- rerun/idempotency and customized-machine impact notes ----
+# This script has two intentionally different modes.
+#
+# Safe mode is the default: ./new-machine-bootstrap.sh or
+# ./new-machine-bootstrap.sh --safe
+# - Goal: install missing bootstrap pieces without deleting, replacing, or
+#   "repairing" an existing customized setup.
+# - Existing Homebrew formulae and casks are skipped.
+# - If a formula's command already exists through another install channel, the
+#   Homebrew formula is skipped rather than taking over that command name.
+# - If a generic cask command name already exists, that cask is skipped rather
+#   than taking over that command name.
+# - Existing app bundles for Codex.app, OpenCode.app, Wave.app, Cursor.app, or
+#   Docker.app that are not tracked by Homebrew are left alone and the matching
+#   cask install is skipped.
+# - Existing JetBrains Mono Nerd Font files in ~/Library/Fonts or
+#   /Library/Fonts cause the optional font cask to be skipped.
+# - Existing managed config blocks in ~/.zprofile, ~/.zshrc, and ~/.ssh/config
+#   are left unchanged. Missing blocks are appended to the end of the file.
+# - Existing Gemini and Wave JSON settings files are left unchanged. Defaults
+#   are written only when the file is absent.
+# - Existing generated completions in ~/.zsh/completions are left unchanged.
+# - Existing ~/.ssh permissions, private/public keys, config permissions, and
+#   ssh-agent/keychain state are left unchanged. Missing SSH pieces are created.
+# - Existing nvm installs are left unchanged, and Node versions, default aliases,
+#   and Corepack state are not changed for an existing Node setup.
+# - Existing Dura launchd service state is left unchanged on rerun.
+# - Homebrew analytics and Homebrew completion symlinks are not modified.
+# - Standalone Docker formulae, docker command paths, npm globals, uv caches,
+#   nvm scripts, pkg-installer Node files, app bundles, and user-local command
+#   paths are not removed.
+# - Docker Desktop quiet settings are created or filled in only for missing
+#   documented keys. Existing Docker Desktop settings, login items, and
+#   LaunchAgents are not removed or overwritten.
+#
+# Unsafe reset mode: ./new-machine-bootstrap.sh --unsafe
+# Alias: ./new-machine-bootstrap.sh --reset
+# - Goal: aggressively converge this Mac onto the bootstrap-owned setup.
+# - Prompts once before reset behavior unless --yes or BOOTSTRAP_ASSUME_YES=1
+#   is used.
+# - Reinstalls Homebrew formulae and casks managed by this script when they are
+#   already installed.
+# - Removes overlapping unmanaged command paths so Homebrew formulae/casks win.
+# - Replaces managed blocks in ~/.zprofile, ~/.zshrc, and ~/.ssh/config.
+# - Rewrites Gemini and Wave settings, backing up invalid JSON first.
+# - Overwrites generated opencode/gemini zsh completions.
+# - Normalizes SSH permissions and adds the key to ssh-agent/keychain.
+# - Restarts/kickstarts the Dura launchd service.
+# - Turns Homebrew analytics off and links Homebrew completions.
+# - Enforces Docker Desktop quiet settings and removes Docker login items or
+#   user LaunchAgents that would start Docker in the background at login.
+#
+# Generally no-op or low-impact in both modes:
+# - Xcode Command Line Tools are skipped when xcode-select already has a path.
+# - Homebrew is loaded from /opt/homebrew or /usr/local when present; installed
+#   only when neither path contains brew.
+# - Git config keys are only written when missing. Existing user.name,
+#   user.email, init.defaultBranch, pull.rebase, rebase.autoStash, fetch.prune,
+#   push.default, core.pager, interactive.diffFilter, delta.navigate, and
+#   delta.side-by-side values are preserved.
+# - Existing ~/.ssh/id_ed25519 and ~/.ssh/id_ed25519.pub files are never
+#   deleted by this script.
+# - The script does not write API keys, OAuth tokens, provider IDs, .env files,
+#   Docker contexts, Docker images, Docker volumes, or repo-level project files.
+#
+# Formulae managed by the script:
+# - curl, git, git-lfs, jq, yq, wget, gnupg, pinentry-mac, age, ripgrep, fd,
+#   bat, eza, tree, hyperfine, watch, ShellCheck, shfmt, git-delta, lazygit,
+#   pre-commit, gitleaks, zstd, zsh-completions, zsh-autosuggestions,
+#   zsh-syntax-highlighting, starship, fzf, fzf-tab, zoxide, atuin, direnv,
+#   dura, uv, nvm, opencode, and gemini-cli.
+#
+# Casks managed by the script:
+# - codex, docker-desktop, codex-app, opencode-desktop, wave, cursor, and
+#   font-jetbrains-mono-nerd-font.
+#
+# Unsafe reset command/path removals:
+# - remove_unmanaged_command_paths checks every executable found by type -a -P
+#   for a managed command name. It skips /bin, /sbin, /usr/bin, and /usr/sbin.
+# - It can remove matching command paths under ~/.cargo/bin, ~/.local/bin,
+#   ~/bin, ~/.opencode/bin, ~/.codex/bin, ~/.gemini/bin, /opt/homebrew/bin,
+#   and /usr/local/bin.
+# - When REMOVE_CURRENT_BREW_BIN=1 is set, it can also remove matching commands
+#   from the current Homebrew prefix's bin/sbin before reinstalling/installing
+#   the intended formula.
+# - Practically, unsafe mode can remove custom or manually installed commands
+#   named curl, git, gpg, rg, fd, bat, eza, delta, lazygit, pre-commit,
+#   gitleaks, starship, fzf, zoxide, atuin, direnv, dura, uv, uvx, opencode,
+#   gemini, pay-respects, docker, docker-compose, docker-buildx, or Docker
+#   credential helpers when they live in those paths.
+#
+# Unsafe reset formula-specific effects:
+# - uv: removes unmanaged uv/uvx command paths and deletes ~/.local/share/uv
+#   and ~/.cache/uv. This can clear uv-managed state, caches, downloaded
+#   interpreters, or project speedups.
+# - nvm: removes ~/.nvm/nvm.sh, ~/.nvm/bash_completion, ~/.nvm/nvm-exec, and
+#   ~/.nvm/install.sh. Existing Node versions under ~/.nvm/versions are not
+#   directly removed, but manual/upstream nvm shims can be replaced by the
+#   Homebrew nvm flow.
+# - Node/npm: on Apple Silicon or any setup where Homebrew prefix is not
+#   /usr/local, removes common macOS pkg-installer Node artifacts under
+#   /usr/local/bin, /usr/local/include, /usr/local/lib/node_modules,
+#   /usr/local/share/doc, /usr/local/share/man, and /usr/local/share/systemtap.
+#   On Intel Homebrew at /usr/local with brew node installed, those removals are
+#   skipped. The script then installs/uses current Node LTS via nvm and enables
+#   Corepack.
+# - npm globals: @openai/codex, @google/gemini-cli, and opencode-ai are
+#   uninstalled from the active global npm environment if npm is available.
+# - Dura: brew services start dura and launchctl kickstart are run.
+# - pay-respects: matching command paths are removed unless the expected
+#   ~/.local/bin command and module executables are already complete.
+#
+# Unsafe reset cask/app effects:
+# - install_app_cask removes ~/Applications/<App>.app for already tracked casks
+#   and removes /Applications/<App>.app plus ~/Applications/<App>.app before a
+#   first Homebrew cask install. This affects Codex.app, OpenCode.app, Wave.app,
+#   and Cursor.app.
+# - Existing Homebrew-managed casks are reinstalled in unsafe mode. This can
+#   replace app bundles while generally leaving app support data outside the app
+#   bundle alone.
+# - The JetBrains Mono Nerd Font cask is optional: install/reinstall failures
+#   are warned about without stopping the script.
+# - Docker Desktop is treated as the source of truth for docker and Docker
+#   Compose v2. Unsafe mode uninstalls standalone brew formulae named docker,
+#   docker-completion, docker-compose, docker-compose-completion, and
+#   docker-buildx, removes matching unmanaged Docker command paths, removes
+#   /usr/local/cli-plugins/docker-compose, and reinstalls Docker Desktop when it
+#   is already tracked by Homebrew.
+# - Docker Desktop settings are written to
+#   ~/Library/Group Containers/group.com.docker/settings-store.json, or the
+#   older settings.json path if that already exists. The bootstrap only writes
+#   documented Docker Desktop settings keys: analyticsEnabled false,
+#   silentModulesUpdate false, and disableUpdate true. Startup-at-login is
+#   handled in unsafe mode by removing macOS login items and user LaunchAgents,
+#   not by inventing undocumented Docker settings. The script intentionally does
+#   not configure Kubernetes, extensions, Docker AI/model runner, MCP Toolkit,
+#   SBOM/background indexing, or Docker terminal settings, and it does not
+#   delete Docker containers, images, volumes, contexts, or the privileged
+#   helper com.docker.vmnetd.
+#
+# Shell/session behavior after any mode that appends or replaces shell blocks:
+# - ~/.local/bin is prepended in managed zprofile/zshrc blocks, which can make
+#   bootstrap-installed user-local commands win over later PATH entries.
+# - EDITOR and VISUAL are set to vim, PAGER is set to less, LESS
+#   is set to -NFRQ, CLICOLOR is enabled, and fzf defaults are set to fd.
+# - The zshrc block initializes fzf, fzf-tab, zoxide, atuin, direnv, nvm lazy
+#   loading, Codex completion, starship, pay-respects, zsh-autosuggestions, and
+#   zsh-syntax-highlighting when available.
+# - Aliases for ls/ll/la/lbin, cat, less, grep, e, v, c, git shortcuts,
+#   reload, and parent-directory navigation are written inside the managed
+#   aliases block.
+# - Telemetry/privacy environment variables are exported in the managed zshrc
+#   block. This can affect tools beyond this script when they honor DO_NOT_TRACK
+#   or the DISABLE_* variables.
+#
+# Operational gotchas:
+# - Because the script uses set -euo pipefail, most unexpected command failures
+#   stop the run. Optional cask install failures and some launchctl/open/ssh-add
+#   calls are intentionally tolerated.
+# - In noninteractive mode without --yes, confirm_step returns "no" for prompts;
+#   this can skip sudo warming, Xcode CLT prompting, Privacy pane opening, and
+#   unsafe reset confirmation. With --yes or BOOTSTRAP_ASSUME_YES=1, default
+#   prompts are accepted.
+# - Safe mode is conservative, not magical: installing a missing Homebrew
+#   formula or cask can still add new files and may fail if Homebrew itself sees
+#   conflicts. The script avoids known destructive cleanup/replacement paths in
+#   safe mode and logs each intentional skip.
