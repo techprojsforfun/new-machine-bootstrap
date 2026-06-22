@@ -952,7 +952,7 @@ open_privacy_settings() {
   pause_for_user "Approve anything you want in System Settings, then press Enter to continue."
 }
 
-HOMEBREW_SHELLENV="$(cat <<'ZSH'
+read -r -d '' HOMEBREW_SHELLENV <<'ZSH' || true
 # Homebrew
 if [[ -z ${HOMEBREW_PREFIX:-} && -x /opt/homebrew/bin/brew ]]; then
   eval "$(/opt/homebrew/bin/brew shellenv)"
@@ -960,9 +960,8 @@ elif [[ -z ${HOMEBREW_PREFIX:-} && -x /usr/local/bin/brew ]]; then
   eval "$(/usr/local/bin/brew shellenv)"
 fi
 ZSH
-)"
 
-ZPROFILE_CUSTOM_ENV="$(cat <<'ZSH'
+read -r -d '' ZPROFILE_CUSTOM_ENV <<'ZSH' || true
 # Custom Env Vars
 # User-local command installs
 local_bin="$HOME/.local/bin"
@@ -991,9 +990,8 @@ export FZF_DEFAULT_COMMAND='fd --hidden --strip-cwd-prefix --exclude .git'
 # Makes Ctrl + T use that same smart file search.
 export FZF_CTRL_T_COMMAND=$FZF_DEFAULT_COMMAND
 ZSH
-)"
 
-ZSHRC_DEV_TOOLS="$(cat <<'ZSH'
+read -r -d '' ZSHRC_DEV_TOOLS <<'ZSH' || true
 # Homebrew
 if [[ -z ${HOMEBREW_PREFIX:-} && -x /opt/homebrew/bin/brew ]]; then
   eval "$(/opt/homebrew/bin/brew shellenv)"
@@ -1131,9 +1129,8 @@ if [[ -n ${HOMEBREW_PREFIX:-} ]]; then
     source "$HOMEBREW_PREFIX/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
 fi
 ZSH
-)"
 
-ZSHRC_ALIASES="$(cat <<'ZSH'
+read -r -d '' ZSHRC_ALIASES <<'ZSH' || true
 # Aliases
 if has eza; then
   alias ls='eza --icons=auto --group-directories-first'
@@ -1174,7 +1171,6 @@ mkcd() {
 
 unfunction has 2>/dev/null
 ZSH
-)"
 
 SSH_CONFIG='Host *
   AddKeysToAgent yes
